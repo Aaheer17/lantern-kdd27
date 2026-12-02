@@ -30,7 +30,10 @@ from itertools import islice
 import pandas as pd
 
 from Models.multi_objective import create_mo_optimizer
-
+from Models.step_log import StepRecorder
+from lemurs_energy import (get_loaders_lemurs, LEMURSEnergyDataset,
+                           sample_lemurs_conditions)
+from lemurs_shape import get_loaders_lemurs_shape, sample_n_lemurs_shape
 class GenerativeModel(nn.Module):
     """
     Base Class for Generative Models to inherit from.
@@ -179,6 +182,54 @@ class GenerativeModel(nn.Module):
         self.blend_alpha_decay_start      = get(self.params, 'blend_alpha_decay_start',      120.0)
         self.blend_use_gradnorm           = get(self.params, 'blend_use_gradnorm',           True)
         self.use_unweighted_loss_for_grad = get(self.params, 'use_unweighted_loss_for_grad', False)
+        # REBUTTAL: floor on cos(phi_align) in the g_ref magnitude rule (was hardcoded 0.05)
+        self.blend_gref_floor             = get(self.params, 'blend_gref_floor',             0.05)
+
+        # ── Cosine gating (Du et al. 2018, arXiv:1812.02224) ─── REBUTTAL ────
+        # 'unweighted' (Alg. 1): g = g_d + g_a  if cos(g_d, g_a) >= threshold, else g_d
+        # 'weighted'   (Alg. 2): g = g_d + max(0, cos) * g_a
+        # cos_gate_ema > 0 smooths the cosine before gating (paper's Atari variant: 0.999)
+        self.cos_gate_mode      = get(self.params, 'cos_gate_mode',      'unweighted')
+        self.cos_gate_threshold = get(self.params, 'cos_gate_threshold', 0.0)
+        self.cos_gate_ema       = get(self.params, 'cos_gate_ema',       0.0)
+        self._cos_gate_ema_state = {}
+
+        # ── AdamW update logging ─────────────────────────────── REBUTTAL ────
+        # Every adam_log_every steps, log the actual parameter update and Adam
+        # counterfactuals. 0 disables. Set equal to grad_diag_every so the
+        # none / weighted_sum / uncertainty branches have g_diff available.
+        self.adam_log_every = get(self.params, 'adam_log_every', 0)
+        self._last_g_d      = None
+
+        # ── E2: update-space diagnostics (Adam-direction study) ──────────────
+        # e2_track=True: every step keep EMAs of g_d and g_a (beta1 of AdamW);
+        # every adam_log_every steps log h_d, h_a, three conflict angles and the
+        # low-v share of the auxiliary's preconditioned norm. Under
+        # mo_method='none' it also computes g_a every step (one extra backward
+        # through the aux loss; the applied gradient is unchanged).
+        self.e2_track   = get(self.params, 'e2_track', False)
+        self._last_g_a  = None
+        self._e2_m_d    = None
+        self._e2_m_a    = None
+        self._e2_layout = None
+
+        # ── diag_extra: Step-0 controls for the Adam-direction study ─────────
+        # (needs adam_log_every > 0; sample-to-sample angles also need e2_track)
+        #  1. adam_cos_mhat_gb / adam_cos_step_mhat: split AdamW's rotation into
+        #     momentum (g_b -> m_hat) and per-coordinate scaling (m_hat -> step).
+        #  2. per-layer gradient RMS, update RMS / lr and eps-dominated fraction
+        #     (Wortsman et al. ICLR 2024 diagnostic).
+        #  3. cos between consecutive minibatches' g_d (and g_a): the noise
+        #     floor for every conflict angle (Elich et al. control).
+        self.diag_extra      = get(self.params, 'diag_extra', False)
+        self._diag_groups    = None
+        self._diag_prev_gd   = None
+        self._diag_prev_ga   = None
+        # ── step_log: per-step rule-vs-step record (H1/H2), needs e2_track + adam_log_every
+        self.step_log        = get(self.params, 'step_log', False)
+        self.step_recorder   = (StepRecorder(self.doc.get_file("step_log.jsonl"))
+                                if self.step_log else None)
+        self._last_rule_info = None
 
         # ── Uncertainty weighting (Kendall et al. 2018) ───────────────────────
         self.use_uncertainty_weighting = get(self.params, 'use_uncertainty_weighting', False)
@@ -193,21 +244,58 @@ class GenerativeModel(nn.Module):
     def prepare_training(self):
 
         print("train_model: Preparing model training")
+        if self.params.get('dataset') == 'lemurs' and self.params.get('model_type') == 'shape':
+            self.train_loader, self.val_loader, self.bounds = get_loaders_lemurs_shape(
+                self.params['lemurs_train_files'],
+                self.params['lemurs_val_files'],
+                self.params.get('batch_size'),
+                self.transforms,
+                device=self.device,
+                shuffle=True,
+                max_showers_per_file=self.params.get('lemurs_max_showers_per_file', None),
+                data_device=self.params.get('lemurs_data_device', None),
+                max_inmemory_gb=self.params.get('lemurs_max_inmemory_gb', 16.0),
+            )
+        elif self.params.get('dataset') == 'lemurs':
+            self.train_loader, self.val_loader, self.bounds = get_loaders_lemurs(
+                self.params['lemurs_train_files'],
+                self.params['lemurs_val_files'],
+                self.params.get('batch_size'),
+                self.transforms,
+                device=self.device,
+                shuffle=True,
+                max_showers_per_file=self.params.get('lemurs_max_showers_per_file', None),
+            )
+        else:
+            self.train_loader, self.val_loader, self.bounds = get_loaders(
+                self.params.get('hdf5_file'),
+                self.params.get('particle_type'),
+                self.params.get('xml_filename'),
+                self.params.get('val_frac'),
+                self.params.get('batch_size'),
+                self.transforms,
+                self.params.get('eps', 1.e-10),
+                device=self.device,
+                shuffle=True,
+                width_noise=self.params.get('width_noise', 1.e-6),
+                single_energy=self.params.get('single_energy', None),
+                aug_transforms=self.aug_transforms
+            )
 
-        self.train_loader, self.val_loader, self.bounds = get_loaders(
-            self.params.get('hdf5_file'),
-            self.params.get('particle_type'),
-            self.params.get('xml_filename'),
-            self.params.get('val_frac'),
-            self.params.get('batch_size'),
-            self.transforms,
-            self.params.get('eps', 1.e-10),
-            device=self.device,
-            shuffle=True,
-            width_noise=self.params.get('width_noise', 1.e-6),
-            single_energy=self.params.get('single_energy', None),
-            aug_transforms=self.aug_transforms
-        )
+        # self.train_loader, self.val_loader, self.bounds = get_loaders(
+        #     self.params.get('hdf5_file'),
+        #     self.params.get('particle_type'),
+        #     self.params.get('xml_filename'),
+        #     self.params.get('val_frac'),
+        #     self.params.get('batch_size'),
+        #     self.transforms,
+        #     self.params.get('eps', 1.e-10),
+        #     device=self.device,
+        #     shuffle=True,
+        #     width_noise=self.params.get('width_noise', 1.e-6),
+        #     single_energy=self.params.get('single_energy', None),
+        #     aug_transforms=self.aug_transforms
+        # )
 
         self.use_scheduler = get(self.params, "use_scheduler", False)
 
@@ -231,7 +319,7 @@ class GenerativeModel(nn.Module):
             print("✓ No auxiliary losses enabled - using simple diffusion loss only")
             self.mo_optimizer = None
             self.mo_method = 'none'
-        elif self.mo_method not in ('none', 'config', 'grad_blend', 'pcgrad', 'imtlg', 'gradnorm','uncertainty'):
+        elif self.mo_method not in ('none', 'config', 'grad_blend', 'pcgrad', 'imtlg', 'gradnorm','uncertainty', 'cos_gate'):
             mo_kwargs = {}
 
             if self.mo_method == 'weighted_sum':
@@ -240,9 +328,9 @@ class GenerativeModel(nn.Module):
                     'energy_loss':       self.lambda_energy,
                     'moment_loss':       self.lambda_moment,
                     'sparsity_loss':     self.lambda_sparsity,
-                    'voxel_energy_loss': self.lambda_voxel_energy,
+                    'voxel_energy_loss': 1.0,   # REBUTTAL FIX: already multiplied by w(s) in batch_loss
                     'voxel_shape_loss':  self.lambda_voxel_shape,
-                    'laplacian_loss':    self.lambda_laplacian,
+                    'laplacian_loss':    1.0,   # REBUTTAL FIX: already multiplied by w(s) in batch_loss
                 }
             elif self.mo_method == 'dwa':
                 mo_kwargs['temperature'] = get(self.params, 'dwa_temperature', 2.0)
@@ -285,6 +373,10 @@ class GenerativeModel(nn.Module):
                     print(f"  ↳ GradNorm magnitude balancer: disabled")
             elif self.mo_method == 'pcgrad':
                 print(f"✓ Multi-objective optimizer: PCGrad (gradient surgery)")
+            elif self.mo_method == 'cos_gate':
+                print(f"✓ Multi-objective optimizer: Cosine gating (Du et al. 2018, "
+                      f"mode={self.cos_gate_mode}, threshold={self.cos_gate_threshold}, "
+                      f"ema={self.cos_gate_ema})")
             elif self.mo_method == 'imtlg':
                 print(f"✓ Multi-objective optimizer: IMTL-G (impartial multi-task learning)")
             elif self.mo_method == 'uncertainty':
@@ -418,7 +510,12 @@ class GenerativeModel(nn.Module):
         n_epochs = get(self.params, "n_epochs", 100)
 
         past_epochs = get(self.params, "total_epochs", 0)
-        if past_epochs != 0:
+        resume_ckpt = get(self.params, "resume_checkpoint", None)
+        if resume_ckpt:
+            past_epochs = self.resume(resume_ckpt)
+            n_epochs    = n_epochs - past_epochs      # n_epochs stays the TOTAL (e.g. 800) in the YAML
+            self._metrics_epoch_offset = past_epochs
+        elif past_epochs != 0:
             self.load(epoch=past_epochs)
             self.scheduler = set_scheduler(self.optimizer, self.params, self.n_trainbatches, last_epoch=self.params.get("total_epochs", -1)*self.n_trainbatches)
         print(f"train_model: Model has been trained for {past_epochs} epochs before.")
@@ -435,6 +532,12 @@ class GenerativeModel(nn.Module):
             if (self.epoch + 1) % self.validate_every == 0:
                 self.eval()
                 self.validate_one_epoch()
+
+            # REBUTTAL: write train_val_metrics.csv during training, not only at the end,
+            # so short diagnostic runs (e.g. gradient-angle checks) can be read while running.
+            _csv_every = int(get(self.params, 'csv_save_every', 0) or 0)
+            if _csv_every > 0 and (self.epoch + 1) % _csv_every == 0:
+                self.save_all_metrics()
 
             if self.sample_periodically:
                 if (self.epoch + 1) % self.sample_every == 0:
@@ -550,7 +653,7 @@ class GenerativeModel(nn.Module):
         if self.mo_method == 'none' or self.mo_optimizer is None:
             return loss_tensors['diffusion_loss'], {}
 
-        if self.mo_method in ('config', 'grad_blend', 'pcgrad', 'imtlg'):
+        if self.mo_method in ('config', 'grad_blend', 'pcgrad', 'imtlg', 'cos_gate'):
             return loss_tensors['diffusion_loss'], {}
 
         use_flags = {
@@ -563,7 +666,10 @@ class GenerativeModel(nn.Module):
             'laplacian_loss':    self.use_laplacian_loss,
         }
 
-        total_loss, mo_info = self.mo_optimizer.combine(loss_tensors, use_flags)
+        # REBUTTAL FIX: pass only enabled objectives; '*_unweighted' keys were
+        # previously summed at weight 1.0 by WeightedSumMethod.combine.
+        active = {k: loss_tensors[k] for k, on in use_flags.items() if on and k in loss_tensors}
+        total_loss, mo_info = self.mo_optimizer.combine(active, use_flags)
 
         return total_loss, mo_info
 
@@ -659,6 +765,7 @@ class GenerativeModel(nn.Module):
 
         info = {}
         g_diff    = grads["diffusion_loss"]
+        self._last_g_d = g_diff          # REBUTTAL: for AdamW update logging
         norm_diff = float(g_diff.norm().item()) + 1e-10
         info["grad_diag_norm_diffusion"] = norm_diff
 
@@ -719,6 +826,10 @@ class GenerativeModel(nn.Module):
             loss_tensors[name].backward(retain_graph=retain)
             g = get_gradient_vector(self.net)
             grads.append(g)
+            if i == 0:
+                self._last_g_d = g.detach().clone()   # REBUTTAL: raw diffusion grad; clone so later clipping of p.grad cannot alias it
+            elif i == 1:
+                self._last_g_a = g.detach().clone()   # E2: raw auxiliary grad (unweighted if use_unweighted_loss_for_grad)
 
             if torch.isnan(g).any() or torch.isinf(g).any():
                 grad_ok = False
@@ -809,6 +920,27 @@ class GenerativeModel(nn.Module):
         return info
 
     # ─────────────────────────────────────────────────────────────────────────
+    # Gate guard for schedule-gated runs (S2/S3)  — REBUTTAL
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _drop_inactive_aux(self, grads: list, objectives: list):
+        """
+        When w_aux(s) = 0 (S2 warmup, S3 terminal phase) the aux gradient is
+        exactly zero. ConFIG / IMTL-G normalize by its length (0/0 -> NaN), so
+        zero-norm aux gradients are removed before the operator runs.
+
+        Returns (grads, objectives, closed). closed=True means every aux
+        gradient was zero: the caller applies grads[0] (pure denoising, same as
+        grad_blend with the gate closed) and skips the operator.
+        Diffusion (index 0) is always kept.
+        """
+        keep = [0] + [i for i in range(1, len(grads))
+                      if float(torch.linalg.vector_norm(grads[i]).item()) > 0.0]
+        grads      = [grads[i] for i in keep]
+        objectives = [objectives[i] for i in keep]
+        return grads, objectives, (len(keep) == 1)
+
+    # ─────────────────────────────────────────────────────────────────────────
     # ConFIG
     # ─────────────────────────────────────────────────────────────────────────
 
@@ -831,6 +963,11 @@ class GenerativeModel(nn.Module):
         if not grad_ok:
             apply_gradient_vector(self.net, grads[0])
             return {"config_used": 0.0}
+
+        grads, objectives, _gate_closed = self._drop_inactive_aux(grads, objectives)
+        if _gate_closed:
+            apply_gradient_vector(self.net, grads[0])
+            return {"config_used": 0.0, "gate_closed": 1.0, "aux_active": 0.0}
 
         g_config = ConFIG_update(grads, use_least_square=False, rtol=0.0001)
         apply_gradient_vector(self.net, g_config)
@@ -891,6 +1028,8 @@ class GenerativeModel(nn.Module):
         info = self._compute_gradient_diagnostics(grads, objectives, g_combined=g_config)
         info["config_used"]           = 1.0
         info["config_num_objectives"] = float(len(objectives))
+        info["gate_closed"]           = 0.0
+        info["aux_active"]            = 1.0
         info.update(_verify_info)
 
         # ── Step-level angle logger (set step_log_epoch in YAML to enable) ──
@@ -1018,7 +1157,7 @@ class GenerativeModel(nn.Module):
 
             cos_diff = float(torch.dot(units[0],
                              g_combined_unit).clamp(-1, 1).item())
-            g_ref    = norms[0] * max(cos_diff, 0.05)   # floor at 0.05
+            g_ref    = norms[0] * max(cos_diff, self.blend_gref_floor)   # floor (default 0.05)
 
             # clip both gradients to g_ref scale
             scale_diff = min(1.0, g_ref / (norms[0] + 1e-8))
@@ -1068,6 +1207,28 @@ class GenerativeModel(nn.Module):
         fallback_threshold = getattr(self, 'blend_fallback_threshold', 150.0)
         alpha_decay_start  = getattr(self, 'blend_alpha_decay_start',  120.0)
 
+        # ── REBUTTAL: angle-regime logging ────────────────────────────────────
+        # aux_active = 0 when w_aux(s) = 0 (gate closed): g_a = 0, theta reads a
+        # meaningless 90 deg, and all regime flags are 0. Fraction of ACTIVE
+        # steps in each regime = mean(regime) / mean(aux_active), computed per
+        # epoch in train_one_epoch (keys *_frac_active).
+        _aux_active = float(norms[1] > 0.0)
+        regime_info = {
+            "aux_active":            _aux_active,
+            "blend_regime_full":     _aux_active * float(theta_deg <= alpha_decay_start),
+            "blend_regime_decay":    _aux_active * float(alpha_decay_start < theta_deg <= fallback_threshold),
+            "blend_regime_fallback": _aux_active * float(theta_deg > fallback_threshold),
+        }
+        if _aux_active == 0.0:
+            _reg = "inactive"
+        elif theta_deg <= alpha_decay_start:
+            _reg = "full"
+        elif theta_deg <= fallback_threshold:
+            _reg = "decay"
+        else:
+            _reg = "fallback"
+        self._last_rule_info = {"regime": _reg, "theta_deg": theta_deg}
+
         # ── Step 5: Adaptive alpha ────────────────────────────────────────────
         if theta_deg <= alpha_decay_start:
             effective_alpha = alpha
@@ -1086,6 +1247,8 @@ class GenerativeModel(nn.Module):
 
         # ── Step 6: Conflict fallback ─────────────────────────────────────────
         if theta_deg > fallback_threshold or dir_norm < 1e-3:
+            if _aux_active != 0.0:
+                self._last_rule_info["regime"] = "fallback"   # path taken, incl. dir_norm < 1e-3
             g_blend = norms[0] * units[0]
             apply_gradient_vector(self.net, g_blend) 
             info = self._compute_gradient_diagnostics(grads, objectives, g_combined=g_blend)
@@ -1102,6 +1265,7 @@ class GenerativeModel(nn.Module):
             info["blend_magnitude_ratio"]  = _mag_ratio
             info["blend_magnitude_capped"] = _mag_capped
             info.update({f"blend_{k}": v for k, v in gradnorm_info.items()})
+            info.update(regime_info)
             return info
 
         beta    = beta_magnitude / (dir_norm + 1e-10)
@@ -1122,6 +1286,114 @@ class GenerativeModel(nn.Module):
         info["blend_magnitude_ratio"]  = _mag_ratio
         info["blend_magnitude_capped"] = _mag_capped
         info.update({f"blend_{k}": v for k, v in gradnorm_info.items()})
+        info.update(regime_info)
+
+        return info
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Cosine gating (Du et al. 2018)  — REBUTTAL baseline
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def _step_with_cos_gate(self, loss_tensors: dict) -> dict:
+        """
+        Cosine gating — Du et al., "Adapting Auxiliary Losses Using Gradient
+        Similarity" (arXiv:1812.02224).
+
+        unweighted (Alg. 1): g = g_d + sum_i 1[cos(g_d, g_i) >= threshold] * g_i
+        weighted   (Alg. 2): g = g_d + sum_i max(0, cos(g_d, g_i)) * g_i
+
+        No magnitude control: g_i enters at its own (scheduled) scale, as in the
+        paper. Gradients come from the same tensors as grad_blend (weighted by
+        w_aux(s) unless use_unweighted_loss_for_grad), so the S-schedule gate
+        is identical: w_aux(s) = 0 gives g_i = 0 and a pure denoising step.
+        """
+        info       = {}
+        objectives = self._get_config_objectives(loss_tensors)
+
+        assert objectives[0] == "diffusion_loss", (
+            f"cos_gate requires diffusion_loss at index 0, got: {objectives}"
+        )
+        if len(objectives) < 2:
+            return {"cos_gate_used": 0.0}
+
+        use_unweighted = getattr(self, 'use_unweighted_loss_for_grad', False)
+        grad_loss_tensors = {}
+        for k in objectives:
+            unweighted_key = k + '_unweighted'
+            if use_unweighted and unweighted_key in loss_tensors:
+                grad_loss_tensors[k] = loss_tensors[unweighted_key]
+            else:
+                grad_loss_tensors[k] = loss_tensors[k]
+
+        grads, grad_ok = self._compute_per_objective_grads(grad_loss_tensors, objectives)
+
+        if not grad_ok:
+            if not hasattr(self, '_grad_nan_count'):
+                self._grad_nan_count = 0
+            self._grad_nan_count += 1
+            apply_gradient_vector(self.net, grads[0])
+            return {
+                "cos_gate_used":  0.0,
+                "grad_nan":       1.0,
+                "grad_nan_total": float(self._grad_nan_count),
+            }
+
+        mode      = getattr(self, 'cos_gate_mode', 'unweighted')
+        threshold = float(getattr(self, 'cos_gate_threshold', 0.0))
+        ema_beta  = float(getattr(self, 'cos_gate_ema', 0.0))
+
+        g_d      = grads[0]
+        norm_d   = float(torch.linalg.vector_norm(g_d).item())
+        g_gate   = g_d.clone()
+        gate_log = {}
+
+        for name, g_i in zip(objectives[1:], grads[1:]):
+            norm_i = float(torch.linalg.vector_norm(g_i).item())
+            active = norm_i > 0.0
+            cos_i  = float(np.clip(
+                float(torch.dot(g_d, g_i).item()) / (norm_d * norm_i + 1e-10), -1.0, 1.0
+            ))
+
+            # EMA of the cosine; only updated while the aux loss is active
+            if ema_beta > 0.0 and active:
+                prev = self._cos_gate_ema_state.get(name, cos_i)
+                self._cos_gate_ema_state[name] = ema_beta * prev + (1.0 - ema_beta) * cos_i
+            cos_used = (self._cos_gate_ema_state.get(name, cos_i)
+                        if ema_beta > 0.0 else cos_i)
+
+            if mode == 'unweighted':
+                coef = 1.0 if cos_used >= threshold else 0.0
+            elif mode == 'weighted':
+                coef = max(0.0, cos_used)
+            else:
+                raise ValueError(f"Unknown cos_gate_mode: '{mode}' (use 'unweighted' or 'weighted')")
+
+            g_gate = g_gate + coef * g_i
+
+            gate_log[f"cos_gate_cos_{name}"]      = cos_i
+            gate_log[f"cos_gate_cos_used_{name}"] = cos_used
+            gate_log[f"cos_gate_coef_{name}"]     = coef
+            gate_log[f"cos_gate_open_{name}"]     = float(active and coef > 0.0)
+            gate_log[f"aux_active_{name}"]        = float(active)
+
+        apply_gradient_vector(self.net, g_gate)
+        _verify_info = self._verify_mo_applied(grads, g_gate, "cos_gate")
+
+        info = self._compute_gradient_diagnostics(grads, objectives, g_combined=g_gate)
+        info.update(gate_log)
+        info.update(_verify_info)
+
+        # primary-aux shortcuts (objectives[1]), same role as blend_theta_deg etc.
+        prim = objectives[1]
+        info["cos_gate_cos"]  = gate_log[f"cos_gate_cos_{prim}"]
+        info["cos_gate_coef"] = gate_log[f"cos_gate_coef_{prim}"]
+        info["cos_gate_open"] = gate_log[f"cos_gate_open_{prim}"]
+        info["aux_active"]    = gate_log[f"aux_active_{prim}"]
+
+        info["cos_gate_used"]         = 1.0
+        info["config_num_objectives"] = float(len(objectives))
+        info["grad_nan"]              = 0.0
+        info["grad_nan_total"]        = float(getattr(self, '_grad_nan_count', 0))
 
         return info
 
@@ -1197,6 +1469,11 @@ class GenerativeModel(nn.Module):
             apply_gradient_vector(self.net, grads[0])
             return {"pcgrad_used": 0.0}
 
+        grads, objectives, _gate_closed = self._drop_inactive_aux(grads, objectives)
+        if _gate_closed:
+            apply_gradient_vector(self.net, grads[0])
+            return {"pcgrad_used": 0.0, "gate_closed": 1.0, "aux_active": 0.0}
+
         g_pc = PCGradOperator().calculate_gradient(grads)
         apply_gradient_vector(self.net, g_pc)
 
@@ -1209,6 +1486,8 @@ class GenerativeModel(nn.Module):
         )
         info["pcgrad_used"]           = 1.0
         info["pcgrad_conflict_pairs"] = float(n_conflicts)
+        info["gate_closed"]           = 0.0
+        info["aux_active"]            = 1.0
         info["config_num_objectives"] = float(len(objectives))
 
         return info
@@ -1237,6 +1516,11 @@ class GenerativeModel(nn.Module):
             apply_gradient_vector(self.net, grads[0])
             return {"imtlg_used": 0.0}
 
+        grads, objectives, _gate_closed = self._drop_inactive_aux(grads, objectives)
+        if _gate_closed:
+            apply_gradient_vector(self.net, grads[0])
+            return {"imtlg_used": 0.0, "gate_closed": 1.0, "aux_active": 0.0}
+
         g_imtlg = IMTLGOperator().calculate_gradient(grads)
         apply_gradient_vector(self.net, g_imtlg)
 
@@ -1250,6 +1534,8 @@ class GenerativeModel(nn.Module):
             info[f"imtlg_proj_{name}"] = float(torch.dot(u, g_imtlg).item())
 
         info["imtlg_used"]            = 1.0
+        info["gate_closed"]           = 0.0
+        info["aux_active"]            = 1.0
         info["config_num_objectives"] = float(len(objectives))
 
         return info
@@ -1296,7 +1582,27 @@ class GenerativeModel(nn.Module):
             loss_tensors['diffusion_loss'].backward()
             return {"gradnorm_used": 0.0, "gradnorm_task_mismatch": 1.0}
 
-        losses = [loss_tensors[k] for k in objectives]
+        # ── REBUTTAL gate guard ───────────────────────────────────────────────
+        # Gate closed (w_aux(s) = 0): every aux tensor is w(s)*L = 0 exactly.
+        # Skip the balancer entirely, so its L0 (first-batches mean) is only
+        # ever measured with the gate open and L_i / L0 never divides by 0.
+        if all(float(loss_tensors[k].detach()) == 0.0 for k in objectives[1:]):
+            loss_tensors['diffusion_loss'].backward()
+            self._last_g_d = None
+            return {"gradnorm_used": 0.0, "gate_closed": 1.0, "aux_active": 0.0}
+
+        # gradnorm_use_unweighted: true -> balancer and gradients use the raw
+        # aux losses, so the S2 ramp does not distort L_i / L0 (the balancer
+        # sets the scale itself, as grad_blend's unit vectors do). Default
+        # false = previous behaviour, reproduces the existing S1 runs.
+        _gn_unw = get(self.params, 'gradnorm_use_unweighted', False)
+        losses = [
+            loss_tensors[k + '_unweighted']
+            if (_gn_unw and k != 'diffusion_loss' and (k + '_unweighted') in loss_tensors)
+            else loss_tensors[k]
+            for k in objectives
+        ]
+        _gn_loss_tensors = dict(zip(objectives, losses))
 
         # ── Step 1: GradNorm weight update FIRST (keeps graph alive) ─────────
         # balancer.step uses autograd.grad(retain_graph=True) internally, so
@@ -1313,7 +1619,7 @@ class GenerativeModel(nn.Module):
         )
 
         # ── Step 2: Per-objective full-network grads (frees graph) ───────────
-        grads, grad_ok = self._compute_per_objective_grads(loss_tensors, objectives)
+        grads, grad_ok = self._compute_per_objective_grads(_gn_loss_tensors, objectives)
 
         if not grad_ok:
             if not hasattr(self, '_grad_nan_count'):
@@ -1339,6 +1645,8 @@ class GenerativeModel(nn.Module):
         # ── Step 4: Diagnostics matched to grad_blend ────────────────────────
         info = self._compute_gradient_diagnostics(grads, objectives, g_combined=g_combined)
         info["gradnorm_used"]         = 1.0
+        info["gate_closed"]           = 0.0
+        info["aux_active"]            = 1.0
         info["config_num_objectives"] = float(len(objectives))
         info["grad_nan"]              = 0.0
         info["grad_nan_total"]        = float(getattr(self, '_grad_nan_count', 0))
@@ -1347,6 +1655,358 @@ class GenerativeModel(nn.Module):
         info.update({f"gradnorm_{k}": v for k, v in gradnorm_info.items()})
 
         return info
+
+    # ============================================================
+    # OPTIMIZER STEP (clip + AdamW + EMA + scheduler)  — REBUTTAL
+    # ============================================================
+
+    @torch.no_grad()
+    def _flat_net(self, which: str) -> torch.Tensor:
+        """Flatten self.net params ('data') or grads ('grad'; None -> zeros), in net.parameters() order."""
+        out = []
+        for p in self.net.parameters():
+            t = p.data if which == 'data' else p.grad
+            out.append(t.detach().flatten() if t is not None
+                       else torch.zeros(p.numel(), device=p.device, dtype=p.dtype))
+        return torch.cat(out)
+
+    @torch.no_grad()
+    def _adam_direction(self, g_flat: torch.Tensor) -> torch.Tensor:
+        """
+        AdamW step direction u for gradient g under the CURRENT optimizer state,
+        without mutating it:  theta_new = theta*(1 - lr*wd) - lr*u.
+        Params with no grad are skipped by AdamW, so u = 0 there.
+        """
+        grp = self.optimizer.param_groups[0]
+        b1, b2 = grp['betas']
+        eps    = grp['eps']
+        out, i = [], 0
+        for p in self.net.parameters():
+            n = p.numel()
+            if p.grad is None:
+                out.append(torch.zeros(n, device=p.device, dtype=p.dtype))
+                i += n
+                continue
+            g  = g_flat[i:i + n].view_as(p)
+            i += n
+            st = self.optimizer.state.get(p, {})
+            t  = int(float(st.get('step', 0))) + 1
+            m  = st.get('exp_avg',    torch.zeros_like(p))
+            v  = st.get('exp_avg_sq', torch.zeros_like(p))
+            m1 = b1 * m + (1.0 - b1) * g
+            v1 = b2 * v + (1.0 - b2) * g * g
+            u  = (m1 / (1.0 - b1 ** t)) / ((v1 / (1.0 - b2 ** t)).sqrt() + eps)
+            out.append(u.flatten())
+        return torch.cat(out)
+
+    # ── E2 helpers ────────────────────────────────────────────────────────────
+    _E2_AUX_KEYS = ("voxel_energy_loss", "laplacian_loss")
+
+    def _e2_backward_none(self, loss_tensors: dict, total_loss: torch.Tensor):
+        """
+        mo_method='none' with e2_track: put dL_diff into p.grad (identical to
+        total_loss.backward()) and also compute g_a from the aux loss
+        (unweighted key preferred, so a zero schedule weight does not zero it).
+        Falls back to plain backward if no aux loss is present.
+        """
+        want    = get(self.params, 'e2_aux_key', None)      # force 'laplacian_loss' / 'voxel_energy_loss'
+        keys    = (want,) if want else self._E2_AUX_KEYS
+        aux_key = next((k for k in keys if k in loss_tensors), None)
+        if aux_key is None:
+            total_loss.backward()
+            return
+        L_a = loss_tensors.get(aux_key + '_unweighted', loss_tensors[aux_key])
+        if not (torch.is_tensor(L_a) and L_a.requires_grad):
+            total_loss.backward()          # aux has no graph (e.g. constant): no g_a this step
+            return
+
+        all_p = list(self.net.parameters())
+        req   = [p for p in all_p if p.requires_grad]
+        g_d_t = torch.autograd.grad(total_loss, req, retain_graph=True,  allow_unused=True)
+        g_a_t = torch.autograd.grad(L_a,        req, retain_graph=False, allow_unused=True)
+
+        gd_map = {id(p): g for p, g in zip(req, g_d_t)}
+        ga_map = {id(p): g for p, g in zip(req, g_a_t)}
+        vd, va = [], []
+        for p in all_p:
+            gd, ga = gd_map.get(id(p)), ga_map.get(id(p))
+            if gd is not None:                                       # same as backward(): accumulate
+                if p.grad is None:
+                    p.grad = gd.detach().clone()
+                else:
+                    p.grad.add_(gd.detach())
+            vd.append(gd.detach().flatten() if gd is not None else torch.zeros(p.numel(), device=p.device, dtype=p.dtype))
+            va.append(ga.detach().flatten() if ga is not None else torch.zeros(p.numel(), device=p.device, dtype=p.dtype))
+        self._last_g_d = torch.cat(vd)
+        self._last_g_a = torch.cat(va)
+
+    def _e2_get_layout(self):
+        """(top-level module name, start, end) slices of the flat param vector."""
+        if self._e2_layout is None:
+            owner = {}
+            for name, p in self.net.named_parameters():
+                owner[id(p)] = name.split('.')[0]
+            spans, i = {}, 0
+            for p in self.net.parameters():
+                n, k = p.numel(), owner.get(id(p), 'other')
+                spans.setdefault(k, []).append((i, i + n))
+                i += n
+            self._e2_layout = spans
+        return self._e2_layout
+
+    @torch.no_grad()
+    def _e2_vhat(self) -> torch.Tensor:
+        """Bias-corrected AdamW second moment, flat, in net.parameters() order (after step)."""
+        b2  = self.optimizer.param_groups[0]['betas'][1]
+        out = []
+        for p in self.net.parameters():
+            st = self.optimizer.state.get(p, {})
+            v  = st.get('exp_avg_sq', None)
+            if v is None:
+                out.append(torch.zeros(p.numel(), device=p.device, dtype=p.dtype))
+                continue
+            t = max(int(float(st.get('step', 1))), 1)
+            out.append((v / (1.0 - b2 ** t)).flatten())
+        return torch.cat(out)
+
+    @torch.no_grad()
+    def _e2_update_ema(self, g_d: torch.Tensor, g_a: torch.Tensor):
+        b1 = self.optimizer.param_groups[0]['betas'][0]
+        if self._e2_m_d is None:
+            self._e2_m_d = torch.zeros_like(g_d)
+            self._e2_m_a = torch.zeros_like(g_a)
+        self._e2_m_d.mul_(b1).add_(g_d, alpha=1.0 - b1)
+        self._e2_m_a.mul_(b1).add_(g_a, alpha=1.0 - b1)
+
+    @torch.no_grad()
+    def _e2_metrics(self, g_d, g_a, dth_grad, lr) -> dict:
+        """
+        h_d, h_a   = g^T dtheta_grad / lr   (>0: applied step raises that loss to first order)
+        cos_raw    = cos(g_d, g_a)                minibatch conflict
+        cos_filt   = cos(m_d, m_a)                momentum-filtered conflict
+        cos_P_*    = <x, P y> / (|x|_P |y|_P)     conflict in Adam's metric, P = 1/(sqrt(vhat)+eps)
+        frac_P*_lowv  share of |P^1/2 g|^2 on coords with vhat below its median
+                      (eps-dominated coords excluded; their share logged separately)
+        """
+        eps  = self.optimizer.param_groups[0]['eps']
+        vhat = self._e2_vhat()
+        sv   = vhat.sqrt()
+        P    = 1.0 / (sv + eps)
+        epsd = sv < eps                                   # eps-dominated coordinates
+        live = ~epsd
+
+        def _cos(a, b):
+            return float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-12))
+
+        def _pcos(a, b):
+            return float(torch.dot(a, P * b) /
+                         (torch.sqrt(torch.dot(a, P * a) * torch.dot(b, P * b)) + 1e-30))
+
+        h_d = float(torch.dot(g_d, dth_grad)) / (lr + 1e-20)
+        h_a = float(torch.dot(g_a, dth_grad)) / (lr + 1e-20)
+
+        out = {
+            "e2_h_d":          h_d,
+            "e2_h_a":          h_a,
+            "e2_h_d_pos":      float(h_d > 0),
+            "e2_h_a_pos":      float(h_a > 0),
+            "e2_cos_step_ga":  _cos(-dth_grad, g_a),
+            "e2_cos_raw":      _cos(g_d, g_a),
+            "e2_cos_filt":     _cos(self._e2_m_d, self._e2_m_a),
+            "e2_cos_P_raw":    _pcos(g_d, g_a),
+            "e2_cos_P_filt":   _pcos(self._e2_m_d, self._e2_m_a),
+            "e2_norm_ratio_raw":  float(g_a.norm() / (g_d.norm() + 1e-12)),
+            "e2_norm_ratio_filt": float(self._e2_m_a.norm() / (self._e2_m_d.norm() + 1e-12)),
+            "e2_frac_eps_dominated": float(epsd.float().mean()),
+        }
+
+        Pga2, Pgd2 = P * g_a * g_a, P * g_d * g_d
+        out["e2_frac_Pga_epsdom"] = float(Pga2[epsd].sum() / (Pga2.sum() + 1e-30))
+        out["e2_frac_Pgd_epsdom"] = float(Pgd2[epsd].sum() / (Pgd2.sum() + 1e-30))
+        if live.any():
+            med  = vhat[live].median()
+            low  = live & (vhat < med)
+            out["e2_frac_Pga_lowv"] = float(Pga2[low].sum() / (Pga2[live].sum() + 1e-30))
+            out["e2_frac_Pgd_lowv"] = float(Pgd2[low].sum() / (Pgd2[live].sum() + 1e-30))
+            for mod, spans in self._e2_get_layout().items():
+                idx  = torch.cat([torch.arange(s, e, device=vhat.device) for s, e in spans])
+                l_m, lw_m = live[idx], low[idx]
+                den  = Pga2[idx][l_m].sum()
+                out[f"e2_frac_Pga_lowv__{mod}"] = float(Pga2[idx][lw_m].sum() / (den + 1e-30))
+        return out
+
+    # ── diag_extra helpers ─────────────────────────────────────────────────────
+    def _diag_get_groups(self, device):
+        """Per-layer index tensors: 'blocks.3' for numbered blocks, else top-level module."""
+        if self._diag_groups is None:
+            owner    = {}
+            children = dict(self.net.named_children())
+            for name, p in self.net.named_parameters():
+                parts = name.split('.')
+                is_list = isinstance(children.get(parts[0]), nn.ModuleList)
+                key = (parts[0] + '.' + parts[1]) if (is_list and len(parts) > 2 and parts[1].isdigit()) else parts[0]
+                owner[id(p)] = key
+            spans, i = {}, 0
+            for p in self.net.parameters():
+                n = p.numel()
+                spans.setdefault(owner.get(id(p), 'other'), []).append((i, i + n))
+                i += n
+            self._diag_groups = {k: torch.cat([torch.arange(a, b, device=device) for a, b in v])
+                                 for k, v in spans.items()}
+        return self._diag_groups
+
+    @torch.no_grad()
+    def _diag_mhat(self) -> torch.Tensor:
+        """Bias-corrected AdamW first moment (after step), flat, net.parameters() order."""
+        b1  = self.optimizer.param_groups[0]['betas'][0]
+        out = []
+        for p in self.net.parameters():
+            st = self.optimizer.state.get(p, {})
+            m  = st.get('exp_avg', None)
+            if m is None:
+                out.append(torch.zeros(p.numel(), device=p.device, dtype=p.dtype))
+                continue
+            t = max(int(float(st.get('step', 1))), 1)
+            out.append((m / (1.0 - b1 ** t)).flatten())
+        return torch.cat(out)
+
+    @torch.no_grad()
+    def _diag_extra_metrics(self, g_app, dth_grad, lr) -> dict:
+        def _cos(a, b):
+            return float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-12))
+        eps  = self.optimizer.param_groups[0]['eps']
+        mhat = self._diag_mhat()
+        sv   = self._e2_vhat().sqrt()
+        u    = dth_grad / (lr + 1e-20)                    # = -u(g_b)
+        out = {
+            # 1. momentum vs scaling split of cos(-dtheta, g_b)
+            "adam_cos_mhat_gb":   _cos(mhat, g_app),       # momentum: g_b -> m_hat
+            "adam_cos_step_mhat": _cos(-dth_grad, mhat),   # scaling:  m_hat -> step
+            # independent check: AdamW's gradient step is exactly -lr * P * m_hat
+            "adam_cos_step_Pmhat_check": _cos(-dth_grad, mhat / (sv + eps)),   # should be 1
+        }
+        # 2. per-layer RMS diagnostics
+        for k, idx in self._diag_get_groups(g_app.device).items():
+            g, uu, s = g_app[idx], u[idx], sv[idx]
+            out[f"diag_grad_rms__{k}"]       = float(g.pow(2).mean().sqrt())
+            out[f"diag_sqrt_vhat_rms__{k}"]  = float(s.pow(2).mean().sqrt())
+            out[f"diag_update_rms_lr__{k}"]  = float(uu.pow(2).mean().sqrt())
+            out[f"diag_frac_epsdom__{k}"]    = float((s < eps).float().mean())
+        out["diag_eps"] = float(eps)
+        return out
+
+    def _optimizer_step(self, loss_scalars: dict) -> float:
+        """
+        Shared post-gradient step for every mo_method branch:
+        clip -> (optional AdamW logging) -> optimizer.step -> EMA -> scheduler.
+        Behaviour is identical to the previous inline blocks; only logging is added.
+
+        Logged every step:
+            clip_bound       1 if clip_grad_norm_ actually rescaled (epoch mean = fraction)
+            clip_total_norm  pre-clip global norm of the applied gradient
+        Logged every adam_log_every steps (needs g_diff from this step):
+            adam_cos_step_gd       cos(-dtheta_grad, g_diff)  vs  cos_combined__diffusion_loss
+            adam_cos_step_grule    cos(-dtheta_grad, g_applied)  (rotation added by Adam)
+            adam_cos_u_rule_u_d    cos(u(g_applied), u(g_diff)), same Adam state
+            adam_scale_gain_2x     ||u(2 g_applied)|| / ||u(g_applied)||  (1 = scale erased, 2 = linear)
+            adam_step_norm_over_lr ||dtheta_grad|| / lr
+            adam_step_check        ||dtheta_grad + lr*u(g_applied)|| / ||lr*u||  (~0 if model of AdamW is right)
+        dtheta_grad = dtheta + lr*wd*theta_before removes the decoupled weight decay.
+        """
+        clip = self.params.get("clip_gradients_to", None)
+        if clip:
+            total_norm = float(nn.utils.clip_grad_norm_(self.net.parameters(), clip))
+            loss_scalars["clip_total_norm"] = total_norm
+            loss_scalars["clip_bound"]      = float(total_norm > clip)
+
+        every = int(getattr(self, "adam_log_every", 0) or 0)
+        g_d   = getattr(self, "_last_g_d", None)
+        log_adam = (every > 0 and self.global_step % every == 0 and g_d is not None)
+
+        if log_adam:
+            n_total = sum(p.numel() for p in self.net.parameters())
+            if g_d.numel() != n_total:
+                # flattening mismatch (e.g. params with no grad dropped); skip, never guess
+                loss_scalars["adam_log_skipped"] = 1.0
+                log_adam = False
+
+        if log_adam:
+            def _cos(a, b):
+                return float(torch.dot(a, b) / (a.norm() * b.norm() + 1e-12))
+            grp   = self.optimizer.param_groups[0]
+            lr    = float(grp['lr'])
+            wd    = float(grp.get('weight_decay', 0.0))
+            g_d   = g_d.to(dtype=torch.get_default_dtype())
+            g_app = self._flat_net('grad')
+            th0   = self._flat_net('data').clone()
+            # AdamW skips params whose grad is None (no update, no decay)
+            stepped = torch.cat([torch.full((p.numel(),), float(p.grad is not None),
+                                            device=p.device, dtype=th0.dtype)
+                                 for p in self.net.parameters()])
+            u_app = self._adam_direction(g_app)
+            u_d   = self._adam_direction(g_d)
+            u_2x  = self._adam_direction(2.0 * g_app)
+
+        # ── E2: EMAs every step; metrics on adam-log steps ──────────────────
+        g_a  = getattr(self, "_last_g_a", None)
+        e2_on = (self.e2_track and g_d is not None and g_a is not None
+                 and g_a.numel() == g_d.numel()
+                 and float(g_a.norm()) > 0.0)          # gate closed with weighted aux -> skip
+        if e2_on:
+            g_d_e2 = g_d.to(dtype=torch.get_default_dtype())
+            g_a_e2 = g_a.to(dtype=torch.get_default_dtype())
+            self._e2_update_ema(g_d_e2, g_a_e2)
+        if self.e2_track:
+            loss_scalars["e2_aux_seen"] = float(e2_on)
+
+        self.optimizer.step()
+
+        if log_adam:
+            dth_grad = (self._flat_net('data') - th0) + lr * wd * th0 * stepped
+            if e2_on:
+                loss_scalars.update(self._e2_metrics(g_d_e2, g_a_e2, dth_grad, lr))
+            if self.diag_extra:
+                loss_scalars.update(self._diag_extra_metrics(g_app, dth_grad, lr))
+                # 3. sample-to-sample control: this minibatch vs the previous one
+                if self._diag_prev_gd is not None and self._diag_prev_gd.numel() == g_d.numel():
+                    loss_scalars["diag_cos_gd_consecutive"] = _cos(g_d, self._diag_prev_gd)
+                if e2_on and self._diag_prev_ga is not None and self._diag_prev_ga.numel() == g_a_e2.numel():
+                    loss_scalars["diag_cos_ga_consecutive"] = _cos(g_a_e2, self._diag_prev_ga)
+            if e2_on and self.step_recorder is not None:
+                self.step_recorder.record(
+                    step=self.global_step, epoch=self.epoch, lr=lr,
+                    g_d=g_d_e2, g_a=g_a_e2,
+                    g_b=g_app.to(dtype=g_d_e2.dtype),
+                    dth_grad=dth_grad, rule_info=self._last_rule_info)
+            loss_scalars.update({
+                "adam_log_skipped":       0.0,
+                "adam_lr":                lr,     # lr used for this step (read before scheduler.step)
+                "adam_cos_step_gd":       _cos(-dth_grad, g_d),
+                "adam_cos_step_grule":    _cos(-dth_grad, g_app),
+                "adam_cos_u_rule_u_d":    _cos(u_app, u_d),
+                "adam_scale_gain_2x":     float(u_2x.norm() / (u_app.norm() + 1e-12)),
+                "adam_step_norm_over_lr": float(dth_grad.norm() / (lr + 1e-20)),
+                "adam_step_check":        float((dth_grad + lr * u_app).norm()
+                                                / (lr * u_app.norm() + 1e-20)),
+            })
+        # keep this step's raw gradients for the next step's consecutive-batch control
+        if self.diag_extra:
+            gd_now = getattr(self, "_last_g_d", None)
+            ga_now = getattr(self, "_last_g_a", None)
+            self._diag_prev_gd = gd_now.detach().to(dtype=torch.get_default_dtype()).clone() if gd_now is not None else None
+            self._diag_prev_ga = (ga_now.detach().to(dtype=torch.get_default_dtype()).clone()
+                                  if (ga_now is not None and float(ga_now.norm()) > 0.0) else None)
+        self._last_g_d = None
+        self._last_g_a = None
+        self._last_rule_info = None
+
+        if hasattr(self, "update_ema"):
+            self.update_ema()
+
+        if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
+            self.scheduler.step()
+
+        return 1.0
 
     # ============================================================
     # TRAINING LOOP
@@ -1400,20 +2060,12 @@ class GenerativeModel(nn.Module):
                         loss_scalars.update(diag)
                     # ─────────────────────────────────────────────────────────
 
-                    total_loss.backward()
+                    if self.e2_track:
+                        self._e2_backward_none(loss_tensors, total_loss)
+                    else:
+                        total_loss.backward()
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
                 else:
                     skipped += 1
                     print(f"Unstable loss at epoch {self.epoch}, batch {batch_id} (skipping step)")
@@ -1448,18 +2100,7 @@ class GenerativeModel(nn.Module):
 
                     total_loss.backward()
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
                 else:
                     skipped += 1
                     print(f"Unstable loss at epoch {self.epoch}, batch {batch_id} (skipping step)")
@@ -1487,18 +2128,7 @@ class GenerativeModel(nn.Module):
 
                     total_loss.backward()
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
                 else:
                     skipped += 1
                     print(f"Unstable loss at epoch {self.epoch}, batch {batch_id} (skipping step)")
@@ -1528,18 +2158,7 @@ class GenerativeModel(nn.Module):
 
                     config_info = self._step_with_config(loss_tensors)
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
 
                     loss_scalars.update(config_info)
                 else:
@@ -1573,18 +2192,7 @@ class GenerativeModel(nn.Module):
 
                     blend_info = self._step_with_grad_blend(loss_tensors)
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
 
                     loss_scalars.update(blend_info)
                 else:
@@ -1607,18 +2215,7 @@ class GenerativeModel(nn.Module):
                 if np.isfinite(loss_scalars["total_loss"]):
                     pcgrad_info = self._step_with_pcgrad(loss_tensors)
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
 
                     loss_scalars.update(pcgrad_info)
                 else:
@@ -1641,18 +2238,7 @@ class GenerativeModel(nn.Module):
                 if np.isfinite(loss_scalars["total_loss"]):
                     imtlg_info = self._step_with_imtlg(loss_tensors)
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
 
                     loss_scalars.update(imtlg_info)
                 else:
@@ -1675,18 +2261,7 @@ class GenerativeModel(nn.Module):
                 if np.isfinite(loss_scalars["total_loss"]):
                     gradnorm_info = self._step_with_gradnorm(loss_tensors)
 
-                    clip = self.params.get("clip_gradients_to", None)
-                    if clip:
-                        nn.utils.clip_grad_norm_(self.net.parameters(), clip)
-
-                    self.optimizer.step()
-                    did_step = 1.0
-
-                    if hasattr(self, "update_ema"):
-                        self.update_ema()
-
-                    if getattr(self, "use_scheduler", False) and getattr(self, "scheduler_step_per_batch", True):
-                        self.scheduler.step()
+                    did_step = self._optimizer_step(loss_scalars)
 
                     loss_scalars.update(gradnorm_info)
                 else:
@@ -1694,9 +2269,39 @@ class GenerativeModel(nn.Module):
                     loss_scalars["gradnorm_used"] = 0.0
                     print(f"Unstable total_loss at epoch {self.epoch}, batch {batch_id} (skipping step)")
 
+            # ==========================================
+            # Branch 8: Cosine gating (Du et al. 2018) — REBUTTAL
+            # ==========================================
+            elif mo_method == "cos_gate":
+                report_total, report_info = self.combine_losses(loss_tensors)
+                report_info = {
+                    k: (float(v.detach().item()) if hasattr(v, "detach") else float(v))
+                    for k, v in (report_info or {}).items()
+                }
+                loss_scalars["total_loss"] = float(report_total.detach().item())
+                loss_scalars.update(report_info)
+
+                if np.isfinite(loss_scalars["total_loss"]):
+
+                    # same pre-method diagnostics as grad_blend, for direct comparison
+                    if (self.grad_diag_every > 0
+                            and self.global_step % self.grad_diag_every == 0):
+                        diag = self._compute_conflict_diagnostics_only(loss_tensors)
+                        loss_scalars.update(diag)
+
+                    cos_gate_info = self._step_with_cos_gate(loss_tensors)
+
+                    did_step = self._optimizer_step(loss_scalars)
+
+                    loss_scalars.update(cos_gate_info)
+                else:
+                    skipped += 1
+                    loss_scalars["cos_gate_used"] = 0.0
+                    print(f"Unstable total_loss at epoch {self.epoch}, batch {batch_id} (skipping step)")
+
             else:
                 raise ValueError(f"Unknown mo_method: '{mo_method}'. "
-                     f"Valid options: none, weighted_sum, config, grad_blend, pcgrad, imtlg, gradnorm, uncertainty")
+                     f"Valid options: none, weighted_sum, config, grad_blend, pcgrad, imtlg, gradnorm, uncertainty, cos_gate")
 
             loss_scalars["did_step"] = float(did_step)
 
@@ -1710,6 +2315,27 @@ class GenerativeModel(nn.Module):
         }
         epoch_stats["num_batches"] = float(n_batches)
         epoch_stats["num_skipped"] = float(skipped)
+
+        # ── REBUTTAL: regime fractions over ACTIVE steps + angle percentiles ──
+        # Keys absent for a method are simply skipped.
+        _active = np.asarray(batch_metrics.get("aux_active", []), dtype=np.float64)
+        _n_active = float(_active.sum()) if _active.size else 0.0
+        epoch_stats["aux_active_steps"] = _n_active
+        for _k in ("blend_regime_full", "blend_regime_decay", "blend_regime_fallback",
+                   "cos_gate_open"):
+            _v = np.asarray(batch_metrics.get(_k, []), dtype=np.float64)
+            if _v.size and _v.size == _active.size:
+                _vv = _v * _active if _k == "cos_gate_open" else _v   # regime flags already gated
+                epoch_stats[f"{_k}_frac_active"] = (float(_vv.sum()) / _n_active
+                                                    if _n_active > 0 else float("nan"))
+        for _k in ("blend_theta_deg", "cos_gate_cos"):
+            _v = np.asarray(batch_metrics.get(_k, []), dtype=np.float64)
+            if _v.size and _v.size == _active.size and _n_active > 0:
+                _v = _v[_active > 0]
+                _v = _v[np.isfinite(_v)]
+                if _v.size:
+                    for _q in (10, 50, 90):
+                        epoch_stats[f"{_k}_active_p{_q}"] = float(np.percentile(_v, _q))
 
         self._append_epoch_metrics(prefix="train", epoch_stats=epoch_stats)
 
@@ -1728,19 +2354,45 @@ class GenerativeModel(nn.Module):
         if hasattr(self, "_print_epoch_summary"):
             self._print_epoch_summary(epoch_stats)
 
+        if getattr(self, "step_recorder", None) is not None:
+            self.step_recorder.flush()
+
         return epoch_stats
 
     def _append_epoch_metrics(self, prefix: str, epoch_stats: dict):
         """
         Store metrics into numpy arrays with names like:
           train_total_loss_epoch, train_diffusion_loss_epoch, ...
+
+        REBUTTAL FIX (row alignment): save_all_metrics pads short arrays at the
+        END, so a key that first appears at epoch e (e.g. diagnostics that only
+        exist once the S2/S3 gate opens, or *_active_p* percentiles) used to be
+        written into rows 0.. instead of e... Now a new key is front-filled with
+        NaN for the epochs already logged, and a key missing this epoch gets NaN,
+        so row i is always epoch i. Only keys written by this function are
+        padded (val_voxel_cfd_epoch etc. are untouched).
         """
+        if not hasattr(self, "_epoch_metric_keys"):
+            self._epoch_metric_keys  = {}
+            self._epoch_metric_count = {}
+        keys   = self._epoch_metric_keys.setdefault(prefix, set())
+        n_prev = self._epoch_metric_count.get(prefix, 0)
+
         for k, v in epoch_stats.items():
             attr = f"{prefix}_{k}_epoch"
-            if not hasattr(self, attr):
-                setattr(self, attr, np.array([], dtype=np.float64))
+            if k not in keys:
+                keys.add(k)
+                prev = getattr(self, attr, None)
+                if not isinstance(prev, np.ndarray) or prev.size != n_prev:
+                    setattr(self, attr, np.full(n_prev, np.nan, dtype=np.float64))
             arr = getattr(self, attr)
             setattr(self, attr, np.append(arr, float(v)))
+
+        for k in keys - set(epoch_stats.keys()):
+            attr = f"{prefix}_{k}_epoch"
+            setattr(self, attr, np.append(getattr(self, attr), np.nan))
+
+        self._epoch_metric_count[prefix] = n_prev + 1
 
     @torch.inference_mode()
     def validate_one_epoch(self):
@@ -1805,7 +2457,7 @@ class GenerativeModel(nn.Module):
             for k, v in metrics.items()
         }
 
-        padded['epoch'] = np.arange(max_len)
+        padded['epoch'] = np.arange(max_len) + int(getattr(self, "_metrics_epoch_offset", 0))
 
         df = pd.DataFrame(padded)
         train_cols = sorted([c for c in df.columns if c.startswith('train_')])
@@ -1872,21 +2524,57 @@ class GenerativeModel(nn.Module):
         self.eval()
 
         t_0 = time.time()
+        if self.params.get('dataset') == 'lemurs' and self.params.get('model_type') == 'shape':
+            sample, transformed_cond = sample_n_lemurs_shape(self)
+            sampling_time = time.time() - t_0
+            self.params["sample_time"] = sampling_time
+            print(f"generate_samples: Finished generating {len(sample)} samples after {sampling_time} s.", flush=True)
+            return sample, transformed_cond
+        if self.params.get('dataset') == 'lemurs':
+            n_gen = get(self.params, "n_samples", 10**5)
+            if self.params.get('lemurs_gen_conds', 'data') == 'data':
+                # conditions of the reference file, so samples and reference match 1:1
+                transformed_cond = LEMURSEnergyDataset(
+                    self.params['lemurs_eval_files'], self.transforms, self.device
+                ).energy[:n_gen]
+            else:
+                # vit4hep sample_initial_conds
+                raw = sample_lemurs_conditions(
+                    n_gen,
+                    gen_Einc=self.params.get('gen_Einc', [1.0e3, 1.0e6]),
+                    gen_theta=self.params.get('gen_theta', [0.87, 2.27]),
+                ).to(self.device)
+                dummy, transformed_cond = None, raw
+                for fn in self.transforms:
+                    if hasattr(fn, 'cond_transform'):
+                        dummy, transformed_cond = fn(dummy, transformed_cond)
+        else:
+            Einc = torch.tensor(
+                10**np.random.uniform(3, 6, size=get(self.params, "n_samples", 10**3))
+                if self.params['eval_dataset'] in ['2', '3'] else
+                self.generate_Einc_ds1(energy=self.single_energy),
+                dtype=torch.get_default_dtype(),
+                device=self.device
+            ).unsqueeze(1)
 
-        Einc = torch.tensor(
-            10**np.random.uniform(3, 6, size=get(self.params, "n_samples", 10**3))
-            if self.params['eval_dataset'] in ['2', '3'] else
-            self.generate_Einc_ds1(energy=self.single_energy),
-            dtype=torch.get_default_dtype(),
-            device=self.device
-        ).unsqueeze(1)
+            dummy, transformed_cond = None, Einc
+            for fn in self.transforms:
+                if hasattr(fn, 'cond_transform'):
+                    dummy, transformed_cond = fn(dummy, transformed_cond)
+        # Einc = torch.tensor(
+        #     10**np.random.uniform(3, 6, size=get(self.params, "n_samples", 10**3))
+        #     if self.params['eval_dataset'] in ['2', '3'] else
+        #     self.generate_Einc_ds1(energy=self.single_energy),
+        #     dtype=torch.get_default_dtype(),
+        #     device=self.device
+        # ).unsqueeze(1)
 
-        dummy, transformed_cond = None, Einc
-        print("creating dummy E_inc!!!!!!!!!")
-        for fn in self.transforms:
-            if hasattr(fn, 'cond_transform'):
-                print("fn: ",fn)
-                dummy, transformed_cond = fn(dummy, transformed_cond)
+        # dummy, transformed_cond = None, Einc
+        # print("creating dummy E_inc!!!!!!!!!")
+        # for fn in self.transforms:
+        #     if hasattr(fn, 'cond_transform'):
+        #         print("fn: ",fn)
+        #         dummy, transformed_cond = fn(dummy, transformed_cond)
 
         batch_size_sample = get(self.params, "batch_size_sample", 100)
         transformed_cond_loader = DataLoader(
@@ -1898,9 +2586,15 @@ class GenerativeModel(nn.Module):
 
             if self.params.get('sample_us', False):
                 print("starting from energy model........")
+                t_u0 = time.time()
                 u_samples = torch.vstack([
                     energy_model.sample_batch(c) for c in transformed_cond_loader
                 ])
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+                t_u1 = time.time()
+                print(f"[timing] energy model: {len(u_samples)} u samples in "
+                      f"{t_u1 - t_u0:.1f} s (load+setup before: {t_u0 - t_0:.1f} s)", flush=True)
 
                 dummy = torch.empty(1, 1)
                 for fn in energy_model.transforms[::-1]:
@@ -1950,7 +2644,9 @@ class GenerativeModel(nn.Module):
                 dataset=transformed_cond, batch_size=batch_size_sample, shuffle=False
             )
 
+        t_s0 = time.time()
         sample = torch.vstack([self.sample_batch(c).cpu() for c in transformed_cond_loader])
+        print(f"[timing] shape model: {len(sample)} showers in {time.time() - t_s0:.1f} s", flush=True)
 
         t_1 = time.time()
         sampling_time = t_1 - t_0
@@ -2017,14 +2713,27 @@ class GenerativeModel(nn.Module):
         if doc is None: doc = self.doc
 
         if self.params['model_type'] == 'energy':
-            reference = CaloChallengeDataset(
-                self.params.get('eval_hdf5_file'),
-                self.params.get('particle_type'),
-                self.params.get('xml_filename'),
-                transform=transforms,
-                device=self.device,
-                single_energy=self.single_energy
-            ).layers
+            if self.params.get('dataset') == 'lemurs':
+                reference = LEMURSEnergyDataset(
+                    self.params['lemurs_eval_files'], transforms, self.device
+                ).layers[:len(samples)]
+            else:
+                reference = CaloChallengeDataset(
+                    self.params.get('eval_hdf5_file'),
+                    self.params.get('particle_type'),
+                    self.params.get('xml_filename'),
+                    transform=transforms,
+                    device=self.device,
+                    single_energy=self.single_energy
+                ).layers
+            # reference = CaloChallengeDataset(
+            #     self.params.get('eval_hdf5_file'),
+            #     self.params.get('particle_type'),
+            #     self.params.get('xml_filename'),
+            #     transform=transforms,
+            #     device=self.device,
+            #     single_energy=self.single_energy
+            # ).layers
 
             print("*******  Starting Reverse Transformation *******")
             for fn in transforms[::-1]:
@@ -2100,9 +2809,13 @@ class GenerativeModel(nn.Module):
         save_dict = {
             "opt":       self.optimizer.state_dict(),
             "net":       self.net.state_dict(),
-            "epoch":     self.epoch,
-            "scheduler": self.scheduler.state_dict()
+            "epoch":       self.epoch,
+            "scheduler":   self.scheduler.state_dict(),
+            "global_step": self.global_step,
         }
+        if getattr(self, "_e2_m_d", None) is not None:
+            save_dict["_e2_m_d"] = self._e2_m_d
+            save_dict["_e2_m_a"] = self._e2_m_a
         if self.gradnorm_balancer is not None:
             save_dict["gradnorm_log_w"]   = self.gradnorm_balancer.log_w.data
             save_dict["gradnorm_L0"]      = self.gradnorm_balancer.L0
@@ -2133,6 +2846,29 @@ class GenerativeModel(nn.Module):
 
         if "ema_net" in state_dicts and hasattr(self, 'ema_model') and self.ema_model is not None:
             self.ema_model.load_state_dict(state_dicts["ema_net"])
+
+    def resume(self, path):
+        """Full training resume: net, AdamW state, scheduler, EMA, GradNorm, global_step.
+        Returns the next epoch index to train. load() is left unchanged for sampling jobs."""
+        sd = torch.load(path, map_location=self.device, weights_only=False)
+        self.net.load_state_dict(sd["net"])
+        self.net.to(self.device)
+        self.optimizer.load_state_dict(sd["opt"])
+        self.scheduler.load_state_dict(sd["scheduler"])
+        if "ema_net" in sd and getattr(self, "ema_model", None) is not None:
+            self.ema_model.load_state_dict(sd["ema_net"])
+        if "gradnorm_log_w" in sd and self.gradnorm_balancer is not None:
+            self.gradnorm_balancer.log_w.data = sd["gradnorm_log_w"]
+            self.gradnorm_balancer.L0         = sd["gradnorm_L0"]
+            self.gradnorm_balancer.w_optim.load_state_dict(sd["gradnorm_w_optim"])
+        next_epoch = int(sd["epoch"]) + 1
+        self.global_step = int(sd.get("global_step", next_epoch * self.n_trainbatches))
+        for k in ("_e2_m_d", "_e2_m_a"):          # present only in checkpoints saved after this fix
+            if k in sd and sd[k] is not None:
+                setattr(self, k, sd[k].to(self.device))
+        print(f"[resume] {path}: next_epoch={next_epoch}, global_step={self.global_step}, "
+              f"lr={self.optimizer.param_groups[0]['lr']:.6e}", flush=True)
+        return next_epoch
 
     def load_other(self, model_dir):
         with open(os.path.join(model_dir, 'params.yaml')) as f:

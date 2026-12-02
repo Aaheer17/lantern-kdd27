@@ -91,6 +91,24 @@ class TBD_DIFF(GenerativeModel):
         print(f"  XML file: {self.xml_file}")
      
         # ========================================
+        # VOXEL WEIGHTING  (REBUTTAL: physics chi-squared weighting)
+        # ========================================
+        # 'legacy' : r_i = (z_hat - z) / sqrt(|z| + eps)                (old loss, unchanged)
+        # 'chi2'   : r_i = w_i (z_hat - z),
+        #            w_i = |dE_i/dz_i| / sqrt(E_i(1-f_i) + b2), not renormalised (error propagation of
+        #            sigma^2(E) = E(1-f) + b2 through the preprocessing chain; detached)
+        self.voxel_weighting       = get(self.params, 'voxel_weighting', 'legacy')
+        self.voxel_noise_floor_var = float(get(self.params, 'voxel_noise_floor_var', 0.01515))  # MeV (variance units)
+        # Huber threshold for the chi2 residual, in units of the noise sigma (r is NOT renormalised,
+        # so r_i = (zhat_i - z_i)/sigma_z,i exactly as in the agreed chi-squared).
+        self.voxel_chi2_delta      = float(get(self.params, 'voxel_chi2_delta', 1.0))
+        self._vox_mean = None      # loaded lazily: means.npy / stds.npy are written by
+        self._vox_std  = None      # StandardizeFromFile when the dataset is built, after __init__
+        self._vox_selfcheck_done = not bool(get(self.params, 'voxel_chi2_selfcheck', True))
+        print(f"  Voxel weighting: {self.voxel_weighting}"
+              + (f" (noise floor var = {self.voxel_noise_floor_var} MeV)" if self.voxel_weighting == 'chi2' else ""))
+
+        # ========================================
         # SPARSITY-SPECIFIC PARAMETERS
         # ========================================
       
@@ -1290,6 +1308,137 @@ class TBD_DIFF(GenerativeModel):
 
     #### if anything bad happens, reason would be the following codes #####
 
+    # ========================================================================
+    # REBUTTAL: chi-squared voxel weights (physics error model)
+    # ========================================================================
+    def _vox_preproc_constants(self):
+        """Read the preprocessing constants from the YAML transforms block (the same values the
+        dataset used) and FAIL LOUDLY if the chain is not the one the chi2 weights were derived for."""
+        tf = self.params.get('transforms', None)
+        if not tf:
+            raise ValueError("voxel_weighting=chi2 needs the 'transforms' block in the YAML")
+        need = ['ScaleVoxels', 'NormalizeByElayer', 'ExclusiveLogitTransform', 'StandardizeFromFile',
+                'LogEnergy', 'ScaleEnergy', 'AddFeaturesToCond']
+        missing = [n for n in need if n not in tf]
+        if missing:
+            raise ValueError(f"voxel_weighting=chi2: transforms missing {missing}")
+        order = list(tf.keys())
+        if not (order.index('ScaleVoxels') < order.index('NormalizeByElayer')
+                < order.index('ExclusiveLogitTransform') < order.index('StandardizeFromFile')):
+            raise ValueError(f"voxel_weighting=chi2: unexpected transform order {order}")
+        elt = tf['ExclusiveLogitTransform'] or {}
+        if not elt.get('rescale', False) or elt.get('exclusions', None):
+            raise ValueError("voxel_weighting=chi2 derived for ExclusiveLogitTransform(rescale=True, no exclusions)")
+        if float((tf.get('LogEnergy') or {}).get('alpha', 0.0)) != 0.0:
+            raise ValueError("voxel_weighting=chi2 derived for LogEnergy(alpha=0)")
+        if int(tf['AddFeaturesToCond']['split_index']) != 6480:
+            raise ValueError("voxel_weighting=chi2 derived for AddFeaturesToCond(split_index=6480)")
+        return dict(
+            d     = float(elt['delta']),
+            e_min = float(tf['ScaleEnergy']['e_min']),
+            e_max = float(tf['ScaleEnergy']['e_max']),
+            scale = float(tf['ScaleVoxels']['factor']),
+            cut   = float((tf.get('CutValues') or {}).get('cut', 0.0)),
+        )
+
+    def _load_vox_stats(self, device, dtype):
+        """Per-voxel mean m_i and std s_i of the logit, exactly as StandardizeFromFile saved them."""
+        import os
+        mp = os.path.join(self.stats_dir, 'means.npy')
+        sp = os.path.join(self.stats_dir, 'stds.npy')
+        self._vox_mean = torch.from_numpy(np.load(mp)).to(device=device, dtype=dtype)
+        self._vox_std  = torch.from_numpy(np.load(sp)).to(device=device, dtype=dtype)
+        assert self._vox_mean.numel() == 6480 and self._vox_std.numel() == 6480, \
+            f"expected 6480 voxel stats, got {self._vox_mean.numel()} / {self._vox_std.numel()}"
+        print(f"[voxel chi2] loaded stats from {self.stats_dir}")
+
+    @torch.no_grad()
+    def _true_energies_from_batch(self, z_true, condition):
+        """
+        Recover, WITHOUT the reverse preprocessing pass:
+            f      : (B,6480) share of layer energy  (undo StandardizeFromFile + ExclusiveLogitTransform)
+            E_layer: (B,6480) layer energy in MeV, repeated over the layer's 144 voxels
+                     (undo ScaleEnergy, LogEnergy, logit on u, NormalizeByElayer u-recursion, ScaleVoxels)
+        z_true: (B,1,45,16,9) or (B,45,16,9) preprocessed truth; condition: (B,46).
+        """
+        k = self._vox_preproc_constants()
+        d = k['d']
+        B = z_true.shape[0]
+        z = z_true.reshape(B, 6480)
+        if self._vox_mean is None:
+            self._load_vox_stats(z.device, z.dtype)
+
+        # share of layer: y = s*z + m ; f = (sigmoid(y) - d) / (1 - 2d)
+        f = ((torch.sigmoid(self._vox_std * z + self._vox_mean) - d) / (1 - 2 * d)).clamp(0, 1)
+
+        # layer energies from the condition: [ScaleEnergy(log E_inc), logit(u_0..u_44)].
+        # Same quantity as the NormalizeByElayer(rev) recursion, but written multiplicatively
+        # (remaining_{l+1} = remaining_l * (1 - u_{l+1})) and in float64: the additive form
+        # total - cumsum loses all precision for deep, low-energy layers in float32.
+        c64 = condition.to(torch.float64)
+        E_inc = torch.exp(c64[:, 0] * (k['e_max'] - k['e_min']) + k['e_min'])           # MeV
+        y = c64[:, 1:]                                                                    # logit(u), (B,45)
+        u   = ((torch.sigmoid(y)  - d) / (1 - 2 * d)).clamp(0, 1)                        # u
+        u_c = ((torch.sigmoid(-y) - d) / (1 - 2 * d)).clamp(0, 1)                        # 1 - u, computed directly
+        remaining = E_inc * u[:, 0]                                                       # 0.35-scaled total
+        Es = []
+        for l in range(u.shape[1] - 1):
+            Es.append(remaining * u[:, l + 1])
+            remaining = remaining * u_c[:, l + 1]
+        Es.append(remaining)
+        E_layer = (torch.stack(Es, 1) / k['scale']).clamp_min(0)                          # MeV, (B,45)
+        E_layer = E_layer.to(z.dtype).repeat_interleave(6480 // u.shape[1], dim=1)        # (B,6480)
+        return f, E_layer
+
+    @torch.no_grad()
+    def voxel_chi2_weights(self, z_true, condition):
+        """
+        w_i = 1/sigma_z,i = |dE_i/dz_i| / sigma_E,i
+            |dE_i/dz_i| = s_i * E_i (1 - f_i)   (= s_i E_layer p(1-p)/(1-2 delta) with p -> f, see below)
+            sigma_E,i^2 = E_i (1 - f_i) + b2       (multinomial variance with the layer total fixed + floor)
+        -> s_i * sqrt(E_i (1 - f_i)) for E >> b2 ;  -> 0 for empty voxels.
+        NOT renormalised: r_i = w_i (zhat_i - z_i) is the residual in units of sigma (true chi-squared).
+        Returns (w, info). Detached.
+        """
+        k = self._vox_preproc_constants()
+        d = k['d']
+        f, E_layer = self._true_energies_from_batch(z_true, condition)
+        # |dE/dz| = s * E_layer * p(1-p)/(1-2d) with p = d + (1-2d) f. We use f in place of p:
+        # they differ only through the logit regulariser d = 1e-6, which is a numerical artefact.
+        # With p, an EMPTY voxel would get w ~ s * E_layer * d / sqrt(b2), a weight set by the
+        # arbitrary d (and large for TeV showers); with f it is exactly 0, as agreed. For any voxel
+        # with f >> d (E >> 1e-6 E_layer, i.e. far below the readout cut) the two are identical.
+        var_mult = (E_layer * f * (1 - f)).clamp_min(0)                        # E (1 - f)  [MeV]
+        jac = self._vox_std * var_mult                                          # |dE/dz|    [MeV]
+        var_E = var_mult + self.voxel_noise_floor_var                           # sigma_E^2
+        w = jac / torch.sqrt(var_E)
+        active = f > k['cut']
+        info = {
+            'voxel_chi2_w_mean_active': float(w[active].mean()) if active.any() else 0.0,
+            'voxel_chi2_w_max':         float(w.max()),
+            'voxel_chi2_active_frac':   float(active.float().mean()),
+        }
+        return w.reshape(z_true.shape), info
+
+    @torch.no_grad()
+    def _voxel_chi2_selfcheck(self, x_real, condition):
+        """One-time consistency check on the first batch (printed, never changes training).
+        For the TRUE batch the recovered shares must sum to 1 in every non-empty layer
+        (up to voxels removed by the 1e-7 cut). This fails if means.npy/stds.npy, the voxel
+        order, or the logit inversion do not match the data."""
+        f, E_layer = self._true_energies_from_batch(x_real, condition)
+        B = f.shape[0]
+        f_sum = f.reshape(B, 45, 144).sum(-1)
+        El = E_layer.reshape(B, 45, 144)[..., 0]
+        nonempty = El > 1e-3
+        dev = (f_sum - 1).abs()[nonempty].max().item() if nonempty.any() else float('nan')
+        print(f"[voxel chi2 selfcheck] max |sum_layer f - 1| over non-empty layers: {dev:.2e} "
+              f"(expect < 1e-3)  min layer E: {El.min().item():.3e} MeV  "
+              f"max layer E: {El.max().item():.1f} MeV  f range: [{f.min().item():.1e}, {f.max().item():.3f}]")
+        if not (dev < 1e-2):
+            print("[voxel chi2 selfcheck] WARNING: shares do not sum to 1. Check stats_dir / transforms before trusting this run.")
+        self._vox_selfcheck_done = True
+
     def compute_auxiliary_losses_log_space(self, x0_pred, x_real, condition):
         """
         Compute ALL auxiliary losses in preprocessed (log) space,
@@ -1315,25 +1464,25 @@ class TBD_DIFF(GenerativeModel):
         with torch.no_grad():
             voxels_true = x_real.squeeze(1)
 
-        # ========================================
-        # 1. MOMENT MATCHING LOSS
-        # ========================================
-        mu_real  = voxels_true.mean(dim=(-1, -2))
-        mu_gen   = voxels_pred.mean(dim=(-1, -2))
-        var_real = voxels_true.var(dim=(-1, -2), unbiased=False)
-        var_gen  = voxels_pred.var(dim=(-1, -2), unbiased=False)
+        # # ========================================
+        # # 1. MOMENT MATCHING LOSS
+        # # ========================================
+        # mu_real  = voxels_true.mean(dim=(-1, -2))
+        # mu_gen   = voxels_pred.mean(dim=(-1, -2))
+        # var_real = voxels_true.var(dim=(-1, -2), unbiased=False)
+        # var_gen  = voxels_pred.var(dim=(-1, -2), unbiased=False)
 
-        moment_loss = (torch.mean((mu_gen  - mu_real) ** 2) +
-                       torch.mean((var_gen - var_real) ** 2))
+        # moment_loss = (torch.mean((mu_gen  - mu_real) ** 2) +
+        #                torch.mean((var_gen - var_real) ** 2))
 
-        aux_loss_tensors['moment_loss'] = moment_loss
-        aux_loss_scalars['moment_loss'] = moment_loss.item()
+        # aux_loss_tensors['moment_loss'] = moment_loss
+        # aux_loss_scalars['moment_loss'] = moment_loss.item()
 
-        # ========================================
-        # 2. SPARSITY & OCCUPANCY LOSS
-        # ========================================
-        sparsity_stats = self.compute_sparsity_occupancy(real=x_real, gen=x0_pred)
-        sparsity_loss  = sparsity_stats['sparsity_match_loss']
+        # # ========================================
+        # # 2. SPARSITY & OCCUPANCY LOSS
+        # # ========================================
+        # sparsity_stats = self.compute_sparsity_occupancy(real=x_real, gen=x0_pred)
+        # sparsity_loss  = sparsity_stats['sparsity_match_loss']
 
         # ========================================
         # 3. VOXEL ENERGY LOSS (Poisson-Weighted Huber in preprocessed space)
@@ -1345,8 +1494,25 @@ class TBD_DIFF(GenerativeModel):
         weight  = self.get_voxel_loss_weight()                   # FIX 5
 
         residuals        = voxels_pred - voxels_true             # FIX 1: (B, 45, 16, 9)
-        poisson_std      = torch.sqrt(torch.abs(voxels_true) + epsilon)  # FIX 2
-        normalized_resid = residuals / poisson_std
+        if self.voxel_weighting == 'chi2':
+            # REBUTTAL: physics chi-squared weight (error propagation of sigma^2 = E(1-f) + b2)
+            if not self._vox_selfcheck_done:
+                self._voxel_chi2_selfcheck(voxels_true, condition)
+            w_chi2, w_info = self.voxel_chi2_weights(voxels_true, condition)   # detached
+            if self.params.get('voxel_log_legacy_angle', True):
+                # DIAGNOSTIC ONLY (never optimised): the old loss on the same batch, so the
+                # gradient-angle diagnostic can compare old vs new loss at identical model states.
+                _legacy = F.huber_loss(residuals / torch.sqrt(torch.abs(voxels_true) + epsilon),
+                                       torch.zeros_like(residuals), delta=delta, reduction='mean')
+                aux_loss_tensors['voxel_legacy_loss'] = _legacy * weight
+                aux_loss_scalars['voxel_legacy_loss_unweighted'] = _legacy.item()
+            normalized_resid = w_chi2 * residuals                               # in units of sigma
+            delta = self.voxel_chi2_delta                                       # Huber threshold in sigma
+            aux_loss_scalars.update(w_info)
+        else:
+            # legacy: weight from the preprocessed value itself (kept for reproducibility)
+            poisson_std      = torch.sqrt(torch.abs(voxels_true) + epsilon)  # FIX 2
+            normalized_resid = residuals / poisson_std
 
         voxel_energy_loss = F.huber_loss(
             normalized_resid,
@@ -1389,16 +1555,16 @@ class TBD_DIFF(GenerativeModel):
             aux_loss_scalars['laplacian_loss']            = 0.0
             aux_loss_scalars['laplacian_loss_weight']     = 0.0
             
-        # ========================================
-        # Sparsity logging
-        # ========================================
-        aux_loss_tensors['sparsity_loss']       = sparsity_loss
-        aux_loss_scalars['sparsity_l1_real']    = sparsity_stats['sparsity_l1_real'].item()
-        aux_loss_scalars['sparsity_l1_gen']     = sparsity_stats['sparsity_l1_gen'].item()
-        aux_loss_scalars['sparsity_match_loss'] = sparsity_stats['sparsity_match_loss'].item()
-        aux_loss_scalars['occ_real']            = sparsity_stats['occ_real'].item()
-        aux_loss_scalars['occ_gen']             = sparsity_stats['occ_gen'].item()
-        aux_loss_scalars['occ_match_loss']      = sparsity_stats['occ_match_loss'].item()
+        # # ========================================
+        # # Sparsity logging
+        # # ========================================
+        # aux_loss_tensors['sparsity_loss']       = sparsity_loss
+        # aux_loss_scalars['sparsity_l1_real']    = sparsity_stats['sparsity_l1_real'].item()
+        # aux_loss_scalars['sparsity_l1_gen']     = sparsity_stats['sparsity_l1_gen'].item()
+        # aux_loss_scalars['sparsity_match_loss'] = sparsity_stats['sparsity_match_loss'].item()
+        # aux_loss_scalars['occ_real']            = sparsity_stats['occ_real'].item()
+        # aux_loss_scalars['occ_gen']             = sparsity_stats['occ_gen'].item()
+        # aux_loss_scalars['occ_match_loss']      = sparsity_stats['occ_match_loss'].item()
 
         return aux_loss_tensors, aux_loss_scalars
 
@@ -2312,4 +2478,3 @@ class TBD_DIFF(GenerativeModel):
                 inverted_samples.append(noisy_samples.detach().cpu())
         
         return torch.cat(inverted_samples, dim=0)[:n_samples]
-    
